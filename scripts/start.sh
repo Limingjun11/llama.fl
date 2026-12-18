@@ -4,7 +4,7 @@ set -e
 sudo apt-get update -qq
 sudo apt-get install -y -qq busybox unzip libgomp1
 
-# 1) 直接下载你给的 llama.cpp 预编译包
+# 1) 下载 llama.cpp 预编译包
 mkdir -p llama-bin
 LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-x64.tar.gz"
 echo "下载 llama.cpp: $LLAMA_URL"
@@ -13,7 +13,7 @@ tar -xzf /tmp/llama.tar.gz -C llama-bin
 
 SERVER=$(find llama-bin -type f -name llama-server | head -1)
 if [ -z "$SERVER" ]; then
-  echo "没找到 llama-server，目录内容："
+  echo "没找到 llama-server"
   find llama-bin -maxdepth 4 -type f | head -80
   exit 1
 fi
@@ -173,15 +173,14 @@ nohup busybox httpd -f -p 8000 -h "$PWD/www" > /tmp/httpd.log 2>&1 &
 sleep 2
 curl -sfI http://127.0.0.1:8000/ >/dev/null && echo "httpd OK"
 
-# 6) 直接下载 bore v0.5.3 并穿透（不走 API）
-BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz"
-echo "下载 bore: $BORE_URL"
-curl -L --retry 3 -o /tmp/bore.tar.gz "$BORE_URL"
-tar -xzf /tmp/bore.tar.gz -C /tmp
-chmod +x /tmp/bore
-/tmp/bore --version
+# 6) 用 cloudflared 穿透（替代 bore.pub）
+CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+echo "下载 cloudflared: $CF_URL"
+curl -L --retry 3 -o /tmp/cloudflared "$CF_URL"
+chmod +x /tmp/cloudflared
+/tmp/cloudflared --version
 
 echo "=========================================="
-echo "下面输出的 bore.pub:PORT 就是公网聊天地址"
+echo "下面输出的 https://xxxx.trycloudflare.com 就是公网聊天地址"
 echo "=========================================="
-exec /tmp/bore local 8000 --to bore.pub
+exec /tmp/cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate

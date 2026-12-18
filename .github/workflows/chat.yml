@@ -8,8 +8,8 @@ on:
         type: choice
         default: '14b-q4km'
         options:
-          - 14b-q4km    # 稳，16GB 内存够
-          - 32b-q2k     # 紧，可能 OOM
+          - 14b-q4km
+          - 32b-q2k
       max_tokens:
         description: '默认 max_tokens'
         default: '512'
@@ -32,13 +32,45 @@ jobs:
           sudo apt-get clean
           df -h
 
-      - name: 编译 llama.cpp
+      # ↓↓↓ 替换原来的“编译 llama.cpp”↓↓↓
+      - name: 下载 llama.cpp 预编译二进制
         run: |
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp
-          cd llama.cpp
-          cmake -B build -DGGML_NATIVE=ON -DGGML_OPENMP=ON -DLLAMA_CURL=OFF
-          cmake --build build --config Release -j"$(nproc)"
-          echo "$PWD/build/bin" >> "$GITHUB_PATH"
+          set -e
+          mkdir -p llama-bin
+          API="https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+
+          # 找 ubuntu-x64 资产（zip 或 tar.gz）
+          URL=$(curl -fsSL "$API" | grep -oE 'https://[^"]*bin-ubuntu-x64\.(zip|tar\.gz)' | head -1)
+          if [ -z "$URL" ]; then
+            echo "未找到 ubuntu-x64 资产，列出全部资产供排查："
+            curl -fsSL "$API" | grep -oE '"browser_download_url": *"[^"]*"'
+            exit 1
+          fi
+          echo "下载: $URL"
+
+          curl -L --retry 3 --retry-delay 5 -o /tmp/llama.bin "$URL"
+
+          case "$URL" in
+            *.zip)
+              sudo apt-get update -qq && sudo apt-get install -y -qq unzip >/dev/null
+              unzip -o /tmp/llama.bin -d llama-bin
+              ;;
+            *.tar.gz)
+              tar -xzf /tmp/llama.bin -C llama-bin
+              ;;
+          esac
+
+          # 定位二进制，兼容子目录
+          SERVER=$(find llama-bin -type f -name llama-server | head -1)
+          if [ -z "$SERVER" ]; then
+            echo "解压后未找到 llama-server，目录内容："
+            find llama-bin -maxdepth 3 -type f | head -50
+            exit 1
+          fi
+          chmod +x "$SERVER"
+          echo "llama-server: $SERVER"
+          "$SERVER" --version || true
+      # ↑↑↑ 替换结束 ↑↑↑
 
       - name: 下载模型
         run: |
@@ -61,38 +93,57 @@ jobs:
         run: |
           set -e
 
-          # 1) 起 llama-server（常驻）
-          nohup llama-server -m "$MODEL_PATH" \
+          # 定位 binary 目录，供 LD_LIBRARY_PATH 使用
+          SERVER=$(find "$GITHUB_WORKSPACE/llama-bin" -type f -name llama-server | head -1)
+          BIN_DIR=$(dirname "$SERVER")
+          export LD_LIBRARY_PATH="$BIN_DIR:$LD_LIBRARY_PATH"
+          echo "BIN_DIR=$BIN_DIR"
+
+          # 1) 起 llama-server
+          nohup "$SERVER" -m "$MODEL_PATH" \
             --host 127.0.0.1 --port 8080 \
             -c 2048 -t "$(nproc)" \
             > /tmp/llama.log 2>&1 &
           LLAMA_PID=$!
 
           echo "等待 llama-server 就绪..."
+          ready=0
           for i in $(seq 1 180); do
             if curl -sf http://127.0.0.1:8080/health >/dev/null 2>&1; then
               echo "ready after $((i*5))s"
+              ready=1
               break
             fi
             if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
               echo "llama-server 已退出，日志："
-              cat /tmp/llama.log
+              tail -100 /tmp/llama.log
               exit 1
             fi
             sleep 5
           done
+          if [ "$ready" -ne 1 ]; then
+            echo "等待超时，日志尾部："
+            tail -100 /tmp/llama.log
+            exit 1
+          fi
 
-          # 2) 起 busybox httpd（CGI 服务）
+          # 2) 起 busybox httpd
           sudo apt-get update -qq && sudo apt-get install -y -qq busybox
           nohup busybox httpd -f -p 8000 -h "$GITHUB_WORKSPACE/www" \
             > /tmp/httpd.log 2>&1 &
           sleep 2
 
-          # 3) 下载 bore 并前台运行（这个 step 会一直跑到 workflow 超时）
-          curl -L --retry 3 -o /tmp/bore.tar.gz \
-            "https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz"
+          # 3) 下载 bore 并前台运行
+          BORE_URL=$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest \
+            | grep -oE 'https://[^"]*x86_64-unknown-linux-musl\.tar\.gz' | head -1)
+          if [ -z "$BORE_URL" ]; then
+            BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz"
+          fi
+          echo "Downloading bore: $BORE_URL"
+          curl -L --retry 3 -o /tmp/bore.tar.gz "$BORE_URL"
           tar -xzf /tmp/bore.tar.gz -C /tmp
           chmod +x /tmp/bore
+          /tmp/bore --version
 
           echo "======================================================"
           echo "下面输出的 bore.pub:PORT 就是公网地址"

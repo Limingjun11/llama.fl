@@ -1,55 +1,15 @@
 #!/usr/bin/env bash
 set -e
 
-# 0) 准备依赖
 sudo apt-get update -qq
 sudo apt-get install -y -qq busybox unzip libgomp1
 
-# 1) 下载 llama.cpp 预编译 linux cpu 二进制
+# 1) 直接下载你给的 llama.cpp 预编译包
 mkdir -p llama-bin
-URL=""
-
-LATEST_ASSET=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest" \
-  | grep -oE 'https://[^"]*nightly-tag\.txt' | head -1 || true)
-
-if [ -n "$LATEST_ASSET" ]; then
-  BUILD=$(curl -fsSL "$LATEST_ASSET" | tr -d '[:space:]\r\n')
-  echo "nightly-tag: [$BUILD]"
-  if [ -n "$BUILD" ]; then
-    for ext in zip tar.gz; do
-      CANDIDATE="https://github.com/ggml-org/llama.cpp/releases/download/${BUILD}/llama-${BUILD}-bin-ubuntu-x64.${ext}"
-      if curl -fsSLI "$CANDIDATE" >/dev/null 2>&1; then
-        URL="$CANDIDATE"
-        break
-      fi
-    done
-  fi
-fi
-
-if [ -z "$URL" ]; then
-  echo "遍历 release 列表找 ubuntu x64 资产..."
-  ALL_URLS=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=50" \
-    | grep -oE 'https://[^"]*ubuntu[^"]*x64[^"]*\.(zip|tar\.gz)' || true)
-  URL=$(echo "$ALL_URLS" | grep -viE '(cuda|vulkan|rocm|sycl|opencl)' | head -1 || true)
-  if [ -z "$URL" ]; then
-    URL=$(echo "$ALL_URLS" | head -1 || true)
-  fi
-fi
-
-if [ -z "$URL" ]; then
-  echo "找不到预编译二进制，列出最近 release 资产："
-  curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5" \
-    | grep -oE '"browser_download_url": *"[^"]*"' | head -80
-  exit 1
-fi
-
-echo "下载 llama.cpp: $URL"
-curl -L --retry 3 --retry-delay 5 -o /tmp/llama.bin "$URL"
-
-case "$URL" in
-  *.zip) unzip -o /tmp/llama.bin -d llama-bin ;;
-  *.tar.gz) tar -xzf /tmp/llama.bin -C llama-bin ;;
-esac
+LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b13435/llama-b13435-bin-ubuntu-x64.tar.gz"
+echo "下载 llama.cpp: $LLAMA_URL"
+curl -L --retry 3 -o /tmp/llama.tar.gz "$LLAMA_URL"
+tar -xzf /tmp/llama.tar.gz -C llama-bin
 
 SERVER=$(find llama-bin -type f -name llama-server | head -1)
 if [ -z "$SERVER" ]; then
@@ -59,18 +19,18 @@ if [ -z "$SERVER" ]; then
 fi
 chmod +x "$SERVER"
 BIN_DIR=$(dirname "$SERVER")
-export LD_LIBRARY_PATH="$BIN_DIR:$BIN_DIR/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$BIN_DIR:${LD_LIBRARY_PATH:-}"
 echo "llama-server: $SERVER"
 "$SERVER" --version || true
 
-# 2) 下载 DeepSeek-R1 14B Q4_K_M
+# 2) 下载模型
 mkdir -p models
 MODEL_URL="https://huggingface.co/unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF/resolve/main/DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf"
 echo "下载模型: $MODEL_URL"
 curl -L --retry 5 --retry-delay 5 -o models/model.gguf "$MODEL_URL"
 ls -lh models/model.gguf
 
-# 3) 自动生成前端网页和 CGI 脚本
+# 3) 生成前端和 CGI
 mkdir -p www/cgi-bin
 
 cat <<'EOF' > www/index.html
@@ -208,18 +168,13 @@ if [ "$ready" -ne 1 ]; then
   exit 1
 fi
 
-# 5) 启动 busybox httpd（CGI）
-echo "启动 busybox httpd..."
+# 5) 启动 busybox httpd
 nohup busybox httpd -f -p 8000 -h "$PWD/www" > /tmp/httpd.log 2>&1 &
 sleep 2
 curl -sfI http://127.0.0.1:8000/ >/dev/null && echo "httpd OK"
 
-# 6) 下载 bore 并穿透 8000
-BORE_URL=$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest \
-  | grep -oE 'https://[^"]*x86_64-unknown-linux-musl\.tar\.gz' | head -1 || true)
-if [ -z "$BORE_URL" ]; then
-  BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz"
-fi
+# 6) 直接下载 bore v0.5.3 并穿透（不走 API）
+BORE_URL="https://github.com/ekzhang/bore/releases/download/v0.5.3/bore-v0.5.3-x86_64-unknown-linux-musl.tar.gz"
 echo "下载 bore: $BORE_URL"
 curl -L --retry 3 -o /tmp/bore.tar.gz "$BORE_URL"
 tar -xzf /tmp/bore.tar.gz -C /tmp

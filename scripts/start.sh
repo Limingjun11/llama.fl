@@ -30,7 +30,7 @@ echo "下载模型: $MODEL_URL"
 curl -L --retry 5 --retry-delay 5 -o models/model.gguf "$MODEL_URL"
 ls -lh models/model.gguf
 
-# 3) 生成前端和 CGI
+# 3) 生成 CGI 前端和接口脚本
 mkdir -p www/cgi-bin
 
 cat <<'EOF' > www/index.html
@@ -91,6 +91,7 @@ cat <<'EOF' > www/cgi-bin/chat.py
 #!/usr/bin/env python3
 import json, os, sys, urllib.error, urllib.request
 LLAMA_URL = os.environ.get("LLAMA_URL", "http://127.0.0.1:8080/v1/chat/completions")
+API_KEY = "sk-llama-r1"
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def send_json(obj, status=200):
@@ -115,7 +116,7 @@ def main():
         send_json({"error": "empty prompt"}, 400); return
     max_tokens = int(payload.get("max_tokens") or 512)
     req_body = json.dumps({
-        "model": "local",
+        "model": "deepseek-r1-14b",
         "messages": [
             {"role": "system", "content": "You are a helpful assistant. Answer concisely."},
             {"role": "user", "content": prompt}
@@ -124,7 +125,14 @@ def main():
         "temperature": 0.6,
         "stream": False
     }).encode("utf-8")
-    req = urllib.request.Request(LLAMA_URL, data=req_body, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(
+        LLAMA_URL,
+        data=req_body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + API_KEY
+        }
+    )
     try:
         with opener.open(req, timeout=900) as resp:
             data = resp.read()
@@ -143,9 +151,13 @@ if __name__ == "__main__":
 EOF
 chmod +x www/cgi-bin/chat.py
 
-# 4) 启动 llama-server
+# 4) 启动 llama-server（开启别名和 API Key）
 echo "启动 llama-server..."
-nohup "$SERVER" -m models/model.gguf --host 127.0.0.1 --port 8080 -c 2048 -t "$(nproc)" \
+nohup "$SERVER" -m models/model.gguf \
+  --host 127.0.0.1 --port 8080 \
+  -a deepseek-r1-14b \
+  --api-key sk-llama-r1 \
+  -c 2048 -t "$(nproc)" \
   > /tmp/llama.log 2>&1 &
 LLAMA_PID=$!
 
@@ -168,19 +180,38 @@ if [ "$ready" -ne 1 ]; then
   exit 1
 fi
 
-# 5) 启动 busybox httpd
+# 5) 启动 busybox httpd（CGI 网页）
 nohup busybox httpd -f -p 8000 -h "$PWD/www" > /tmp/httpd.log 2>&1 &
 sleep 2
 curl -sfI http://127.0.0.1:8000/ >/dev/null && echo "httpd OK"
 
-# 6) 用 cloudflared 穿透（替代 bore.pub）
+# 6) 下载 cloudflared
 CF_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 echo "下载 cloudflared: $CF_URL"
 curl -L --retry 3 -o /tmp/cloudflared "$CF_URL"
 chmod +x /tmp/cloudflared
 /tmp/cloudflared --version
 
-echo "=========================================="
-echo "下面输出的 https://xxxx.trycloudflare.com 就是公网聊天地址"
-echo "=========================================="
-exec /tmp/cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate
+# 7) 两个隧道：8000 给 CGI Web，8080 给 OpenAI API
+nohup /tmp/cloudflared tunnel --url http://127.0.0.1:8000 --no-autoupdate > /tmp/cf-web.log 2>&1 &
+nohup /tmp/cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > /tmp/cf-api.log 2>&1 &
+
+WEB_URL=""
+API_URL=""
+for i in $(seq 1 30); do
+  WEB_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/cf-web.log | head -1 || true)
+  API_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' /tmp/cf-api.log | head -1 || true)
+  if [ -n "$WEB_URL" ] && [ -n "$API_URL" ]; then
+    break
+  fi
+  sleep 2
+done
+
+echo "=========================================================="
+echo "CGI 聊天网页: $WEB_URL"
+echo "OpenAI API Base URL: $API_URL/v1"
+echo "API Key: sk-llama-r1"
+echo "Model: deepseek-r1-14b"
+echo "=========================================================="
+
+tail -n 20 -f /tmp/cf-web.log /tmp/cf-api.log
